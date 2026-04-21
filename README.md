@@ -8,6 +8,7 @@ It shows:
 - price to beat
 - live Up/Down order book prices
 - market lean and momentum
+- live alpha ideas
 - your live position and PnL
 - fast command entry for buying and selling
 
@@ -23,13 +24,8 @@ Create a `.env` file with at least:
 
 ```env
 PK=0xyour_private_key
+POLYMARKET_PROXY_ADDRESS=Your Polymarket proxy address
 ```
-
-Notes:
-
-- the default proxy/funder address is already built into the app
-- `.env` is ignored by git
-- you can optionally set `POLYMARKET_PROXY_ADDRESS` if you want to override the default
 
 ## Run
 
@@ -55,7 +51,9 @@ python btc_5m_cli.py --once
 ## What Makes It Nice
 
 - live BTC stream from Polymarket RTDS
+- live BTC spot tape from Binance and Coinbase for alpha
 - live Up/Down market stream from the order book websocket
+- first alpha strategy: last-second momentum arbitrage with a probabilistic edge model
 - simple fast keyboard flow
 - current-market-only view so the screen stays focused
 

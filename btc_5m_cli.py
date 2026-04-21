@@ -18,6 +18,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import subprocess
 import threading
@@ -63,6 +64,14 @@ class Config:
         "BTC5_RTDS_WS_URL",
         "wss://ws-live-data.polymarket.com",
     )
+    BINANCE_WS_URL = os.getenv(
+        "BTC5_BINANCE_WS_URL",
+        "wss://stream.binance.com:9443/ws/btcusdt@trade",
+    )
+    COINBASE_WS_URL = os.getenv(
+        "BTC5_COINBASE_WS_URL",
+        "wss://ws-feed.exchange.coinbase.com",
+    )
     DEFAULT_PROXY_ADDRESS = "0x6D3b8a79C57A1F4A5FF88F5410Fa34277d7DF9eF"
 
     CHAIN_ID = int(os.getenv("POLY_CHAIN_ID", "137"))
@@ -88,7 +97,18 @@ class Config:
     STREAM_RECONNECT_SECONDS = float(os.getenv("BTC5_STREAM_RECONNECT_SECONDS", "1.0"))
     MAX_STREAM_POINTS = int(os.getenv("BTC5_MAX_STREAM_POINTS", "240"))
     MAX_STREAM_TRADES = int(os.getenv("BTC5_MAX_STREAM_TRADES", "160"))
+    MAX_CEX_POINTS = int(os.getenv("BTC5_MAX_CEX_POINTS", "240"))
     BTC_RTDS_FILTER = os.getenv("BTC5_RTDS_FILTER", '{"symbol":"btc/usd"}')
+    CEX_STALE_SECONDS = float(os.getenv("BTC5_CEX_STALE_SECONDS", "2.5"))
+    ALPHA_MONITOR_WINDOW_SECONDS = int(os.getenv("BTC5_ALPHA_MONITOR_WINDOW_SECONDS", "180"))
+    ALPHA_ACTIVE_WINDOW_SECONDS = int(os.getenv("BTC5_ALPHA_ACTIVE_WINDOW_SECONDS", "60"))
+    ALPHA_MIN_SECONDS_REMAINING = int(os.getenv("BTC5_ALPHA_MIN_SECONDS_REMAINING", "8"))
+    ALPHA_MIN_VOLUME_USD = float(os.getenv("BTC5_ALPHA_MIN_VOLUME_USD", "1000"))
+    ALPHA_MIN_EDGE = float(os.getenv("BTC5_ALPHA_MIN_EDGE", "0.06"))
+    ALPHA_MONTE_CARLO_PATHS = int(os.getenv("BTC5_ALPHA_MONTE_CARLO_PATHS", "1000"))
+    ALPHA_DRIFT_LOOKBACK_SECONDS = int(os.getenv("BTC5_ALPHA_DRIFT_LOOKBACK_SECONDS", "24"))
+    ALPHA_VOL_LOOKBACK_SECONDS = int(os.getenv("BTC5_ALPHA_VOL_LOOKBACK_SECONDS", "60"))
+    ALPHA_HISTORY_SECONDS = int(os.getenv("BTC5_ALPHA_HISTORY_SECONDS", "150"))
 
     BTC_5M_SERIES_ID = int(os.getenv("BTC5_SERIES_ID", "10684"))
     CHAINLINK_BTC_FEED_ID = os.getenv(
@@ -184,6 +204,19 @@ def format_prob(value: Optional[float]) -> str:
     return f"{value * 100:.1f}%"
 
 
+def format_cents(value: Optional[float]) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value * 100:.1f}c"
+
+
+def format_signed_cents(value: Optional[float]) -> str:
+    if value is None:
+        return "n/a"
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}{abs(value) * 100:.1f}c"
+
+
 def format_pct(value: Optional[float], places: int = 1) -> str:
     if value is None:
         return "n/a"
@@ -198,6 +231,19 @@ def format_age(seconds: float) -> str:
     minutes = int(seconds // 60)
     secs = int(seconds % 60)
     return f"{minutes}m {secs:02d}s"
+
+
+def normal_cdf(value: float) -> float:
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+
+
+def parse_iso_timestamp(value: Any) -> Optional[float]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def normalize_private_key(raw_value: Optional[str]) -> Optional[str]:
@@ -387,6 +433,26 @@ class ChainlinkPoint:
 
 
 @dataclass
+class CexPoint:
+    timestamp: float
+    price: float
+    venue: str
+    size: Optional[float] = None
+    notional: Optional[float] = None
+
+
+@dataclass
+class CexVenueQuote:
+    venue: str
+    price: Optional[float] = None
+    size: Optional[float] = None
+    bid: Optional[float] = None
+    ask: Optional[float] = None
+    updated_at: Optional[float] = None
+    venue_timestamp: Optional[float] = None
+
+
+@dataclass
 class OutcomeQuote:
     name: str
     token_id: str
@@ -464,6 +530,20 @@ class MarketContext:
 
 
 @dataclass
+class AlphaIdea:
+    name: str
+    stance: str
+    confidence_pct: Optional[float] = None
+    fair_price: Optional[float] = None
+    market_price: Optional[float] = None
+    net_edge: Optional[float] = None
+    fair_prob_up: Optional[float] = None
+    market_prob_up: Optional[float] = None
+    status: str = ""
+    reasons: List[str] = field(default_factory=list)
+
+
+@dataclass
 class Snapshot:
     captured_at: float
     market: MarketContext
@@ -476,9 +556,15 @@ class Snapshot:
     momentum_reasons: List[str] = field(default_factory=list)
     positions: List[PositionView] = field(default_factory=list)
     trades: List[Dict[str, Any]] = field(default_factory=list)
+    cex_points: List[CexPoint] = field(default_factory=list)
+    cex_feeds: Dict[str, CexVenueQuote] = field(default_factory=dict)
+    cex_price: Optional[float] = None
+    alpha_ideas: List[AlphaIdea] = field(default_factory=list)
     status_note: str = ""
     btc_stream_at: Optional[float] = None
     market_stream_at: Optional[float] = None
+    binance_stream_at: Optional[float] = None
+    coinbase_stream_at: Optional[float] = None
 
 
 class AuthContext:
@@ -1045,11 +1131,359 @@ class App:
         self.once = once
         self.streams_enabled = create_connection is not None
 
+    def _fresh_cex_feeds(self, snapshot: Snapshot) -> List[CexVenueQuote]:
+        cutoff = time.time() - Config.CEX_STALE_SECONDS
+        feeds = []
+        for feed in snapshot.cex_feeds.values():
+            if feed.price is None or feed.updated_at is None or feed.updated_at < cutoff:
+                continue
+            feeds.append(feed)
+        feeds.sort(key=lambda item: item.updated_at or 0.0, reverse=True)
+        return feeds
+
+    def _composite_cex_price(self, snapshot: Snapshot) -> Optional[float]:
+        fresh = self._fresh_cex_feeds(snapshot)
+        prices = sorted(feed.price for feed in fresh if feed.price is not None)
+        if not prices:
+            return None
+        if len(prices) == 1:
+            return prices[0]
+        return sum(prices) / len(prices)
+
+    def _build_cex_series(
+        self,
+        snapshot: Snapshot,
+        lookback_seconds: int,
+    ) -> List[Tuple[float, float]]:
+        cutoff = time.time() - lookback_seconds
+        buckets: Dict[int, Tuple[float, float]] = {}
+        for point in snapshot.cex_points:
+            if point.timestamp < cutoff:
+                continue
+            key = int(point.timestamp)
+            existing = buckets.get(key)
+            if existing is None or point.timestamp > existing[0]:
+                buckets[key] = (point.timestamp, point.price)
+        series = [(float(key), value[1]) for key, value in sorted(buckets.items())]
+        if not series and snapshot.cex_price is not None:
+            return [(time.time(), snapshot.cex_price)]
+        return series
+
+    def _recent_polymarket_volume_usd(self, snapshot: Snapshot, lookback_seconds: int = 60) -> float:
+        cutoff = now_ts() - lookback_seconds
+        total = 0.0
+        for trade in snapshot.trades:
+            if safe_int(trade.get("timestamp"), 0) < cutoff:
+                continue
+            size = safe_float(trade.get("size"), 0.0) or 0.0
+            price = safe_float(trade.get("price"), 0.0) or 0.0
+            total += size * price
+        return total
+
+    def _build_last_second_momentum_alpha(self, snapshot: Snapshot) -> AlphaIdea:
+        name = "Last-Second Momentum Arb"
+        remaining = max(0, snapshot.market.end_ts - now_ts())
+        if snapshot.price_to_beat is None:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Need a live price-to-beat before the model can arm",
+            )
+
+        fresh_feeds = self._fresh_cex_feeds(snapshot)
+        if not fresh_feeds:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Waiting for fresh Binance/Coinbase BTC ticks",
+            )
+
+        series = self._build_cex_series(snapshot, Config.ALPHA_HISTORY_SECONDS)
+        if len(series) < 12:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="CEX tape is warming up",
+                reasons=[f"{len(series)}s of composite history collected"],
+            )
+
+        cex_price = snapshot.cex_price or series[-1][1]
+        if cex_price <= 0:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Live CEX price is unavailable",
+            )
+
+        latest_ts = series[-1][0]
+        drift_cutoff = latest_ts - Config.ALPHA_DRIFT_LOOKBACK_SECONDS
+        vol_cutoff = latest_ts - Config.ALPHA_VOL_LOOKBACK_SECONDS
+        drift_returns: List[float] = []
+        vol_returns: List[float] = []
+        atr_samples: List[float] = []
+
+        for previous, current in zip(series, series[1:]):
+            prev_ts, prev_price = previous
+            curr_ts, curr_price = current
+            if prev_price <= 0 or curr_price <= 0 or curr_ts <= prev_ts:
+                continue
+            step_seconds = max(1.0, curr_ts - prev_ts)
+            log_return = math.log(curr_price / prev_price) / step_seconds
+            atr_ratio = abs(curr_price - prev_price) / prev_price / step_seconds
+            if curr_ts >= vol_cutoff:
+                vol_returns.append(log_return)
+                atr_samples.append(atr_ratio)
+            if curr_ts >= drift_cutoff:
+                drift_returns.append(log_return)
+
+        if len(vol_returns) < 8:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Need a bit more live CEX variance before pricing the edge",
+            )
+
+        mu = mean(drift_returns or vol_returns)
+        sigma = max(
+            stddev(vol_returns),
+            mean(atr_samples) * 1.25,
+            1e-6,
+        )
+        mu = clamp(mu, -0.0015, 0.0015)
+        sigma = clamp(sigma, 0.00002, 0.02)
+
+        horizon_seconds = max(float(remaining), 1.0)
+        beat_price = snapshot.price_to_beat
+        if beat_price is None or beat_price <= 0:
+            return AlphaIdea(name=name, stance="WAIT", status="Beat line is not ready")
+
+        vol_term = sigma * math.sqrt(horizon_seconds)
+        if vol_term <= 1e-9:
+            closed_form_up = 1.0 if cex_price >= beat_price else 0.0
+        else:
+            z_score = (
+                math.log(beat_price / cex_price)
+                - ((mu - (0.5 * sigma * sigma)) * horizon_seconds)
+            ) / vol_term
+            closed_form_up = 1.0 - normal_cdf(z_score)
+
+        monte_carlo_up = closed_form_up
+        if remaining <= Config.ALPHA_MONITOR_WINDOW_SECONDS:
+            rng_seed = int(latest_ts) ^ snapshot.market.end_ts ^ len(series)
+            rng = random.Random(rng_seed)
+            hits = 0
+            drift_component = (mu - (0.5 * sigma * sigma)) * horizon_seconds
+            shock_scale = sigma * math.sqrt(horizon_seconds)
+            for _ in range(max(1, Config.ALPHA_MONTE_CARLO_PATHS)):
+                shock = rng.gauss(0.0, 1.0)
+                terminal = cex_price * math.exp(drift_component + (shock_scale * shock))
+                if terminal >= beat_price:
+                    hits += 1
+            monte_carlo_up = hits / max(1, Config.ALPHA_MONTE_CARLO_PATHS)
+
+        fair_prob_up = clamp((closed_form_up * 0.55) + (monte_carlo_up * 0.45), 0.01, 0.99)
+        up_market_price = snapshot.market.up.gamma_ask
+        if up_market_price is None:
+            up_market_price = snapshot.market.up.buy_reference() or snapshot.market.up.display_price
+        down_market_price = snapshot.market.down.gamma_ask
+        if down_market_price is None:
+            down_market_price = snapshot.market.down.buy_reference() or snapshot.market.down.display_price
+        if up_market_price is None or down_market_price is None:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status="Need both Up/Down live asks before comparing fair value",
+            )
+
+        fee_drag = clamp(snapshot.market.fee_rate_bps / 10000.0, 0.0, 0.03)
+        up_edge = fair_prob_up - up_market_price - fee_drag
+        down_edge = (1.0 - fair_prob_up) - down_market_price - fee_drag
+        choose_up = up_edge >= down_edge
+        fair_price = fair_prob_up if choose_up else (1.0 - fair_prob_up)
+        market_price = up_market_price if choose_up else down_market_price
+        net_edge = up_edge if choose_up else down_edge
+
+        agreement = 1.0 - abs(closed_form_up - monte_carlo_up)
+        confidence = clamp(
+            (((fair_price if choose_up else (1.0 - fair_prob_up)) * 0.70) + (agreement * 0.30))
+            * 100.0,
+            1.0,
+            99.0,
+        )
+
+        venue_names = "/".join(feed.venue.title() for feed in fresh_feeds)
+        venue_prices = [feed.price for feed in fresh_feeds if feed.price is not None]
+        venue_dispersion = 0.0
+        if len(venue_prices) >= 2 and cex_price > 0:
+            venue_dispersion = ((max(venue_prices) - min(venue_prices)) / cex_price) * 10000.0
+        pm_volume_60s = self._recent_polymarket_volume_usd(snapshot, 60)
+
+        reasons = [
+            f"CEX {format_usd(cex_price, 2)} vs beat {format_usd(beat_price, 2)}",
+            f"fair Up {format_prob(fair_prob_up)} | MC {format_prob(monte_carlo_up)} | PM Up {format_prob(snapshot.market_prob_up)}",
+            f"{venue_names} live | PM vol {format_usd(pm_volume_60s)} / 60s | venue spread {venue_dispersion:.1f} bps",
+        ]
+
+        if remaining > Config.ALPHA_ACTIVE_WINDOW_SECONDS:
+            return AlphaIdea(
+                name=name,
+                stance="WATCH",
+                confidence_pct=confidence,
+                fair_price=fair_price,
+                market_price=market_price,
+                net_edge=net_edge,
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=f"Monitoring now, but only act inside the final {Config.ALPHA_ACTIVE_WINDOW_SECONDS}s",
+                reasons=reasons,
+            )
+
+        if remaining < Config.ALPHA_MIN_SECONDS_REMAINING:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                confidence_pct=confidence,
+                fair_price=fair_price,
+                market_price=market_price,
+                net_edge=net_edge,
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=f"Too close to expiry ({remaining}s left) for clean execution",
+                reasons=reasons,
+            )
+
+        if pm_volume_60s < Config.ALPHA_MIN_VOLUME_USD:
+            return AlphaIdea(
+                name=name,
+                stance="SKIP",
+                confidence_pct=confidence,
+                fair_price=fair_price,
+                market_price=market_price,
+                net_edge=net_edge,
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=(
+                    f"Skip: only {format_usd(pm_volume_60s)} traded in the last 60s "
+                    f"(need {format_usd(Config.ALPHA_MIN_VOLUME_USD)})"
+                ),
+                reasons=reasons,
+            )
+
+        if net_edge < Config.ALPHA_MIN_EDGE:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                confidence_pct=confidence,
+                fair_price=fair_price,
+                market_price=market_price,
+                net_edge=net_edge,
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=(
+                    f"Wait: net edge {format_prob(net_edge)} is below the "
+                    f"{format_prob(Config.ALPHA_MIN_EDGE)} trigger"
+                ),
+                reasons=reasons,
+            )
+
+        stance = "BUY UP" if choose_up else "BUY DOWN"
+        return AlphaIdea(
+            name=name,
+            stance=stance,
+            confidence_pct=confidence,
+            fair_price=fair_price,
+            market_price=market_price,
+            net_edge=net_edge,
+            fair_prob_up=fair_prob_up,
+            market_prob_up=snapshot.market_prob_up,
+            status=f"Active now with {remaining}s left",
+            reasons=reasons,
+        )
+
+    def _carry_forward_quote(self, source: OutcomeQuote, target: OutcomeQuote) -> None:
+        if source.midpoint is not None:
+            target.midpoint = source.midpoint
+        if source.last_trade is not None:
+            target.last_trade = source.last_trade
+        if source.gamma_bid is not None:
+            target.gamma_bid = source.gamma_bid
+        if source.gamma_ask is not None:
+            target.gamma_ask = source.gamma_ask
+        if source.best_bid_size is not None:
+            target.best_bid_size = source.best_bid_size
+        if source.best_ask_size is not None:
+            target.best_ask_size = source.best_ask_size
+        target.book_bids = dict(source.book_bids)
+        target.book_asks = dict(source.book_asks)
+
+    def _merge_live_snapshot(
+        self,
+        previous: Optional[Snapshot],
+        current: Snapshot,
+    ) -> Snapshot:
+        if previous is None:
+            return current
+
+        current.btc_stream_at = previous.btc_stream_at
+        current.market_stream_at = previous.market_stream_at
+        current.binance_stream_at = previous.binance_stream_at
+        current.coinbase_stream_at = previous.coinbase_stream_at
+        current.cex_feeds = {
+            venue: CexVenueQuote(
+                venue=feed.venue,
+                price=feed.price,
+                size=feed.size,
+                bid=feed.bid,
+                ask=feed.ask,
+                updated_at=feed.updated_at,
+                venue_timestamp=feed.venue_timestamp,
+            )
+            for venue, feed in previous.cex_feeds.items()
+        }
+        current.cex_points = list(previous.cex_points)
+        current.cex_price = previous.cex_price
+
+        report_map: Dict[int, ChainlinkPoint] = {}
+        for report in current.chainlink_reports + previous.chainlink_reports:
+            report_map[report.timestamp] = report
+        current.chainlink_reports = list(report_map.values())
+
+        if previous.market.condition_id == current.market.condition_id:
+            self._carry_forward_quote(previous.market.up, current.market.up)
+            self._carry_forward_quote(previous.market.down, current.market.down)
+
+            seen = set()
+            merged_trades: List[Dict[str, Any]] = []
+            for trade in current.trades + previous.trades:
+                key = (
+                    trade.get("asset"),
+                    trade.get("timestamp"),
+                    trade.get("price"),
+                    trade.get("size"),
+                    trade.get("side"),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged_trades.append(trade)
+            current.trades = merged_trades
+
+        return current
+
     def _recompute_snapshot_view(self, snapshot: Snapshot) -> None:
         snapshot.chainlink_reports.sort(key=lambda point: point.timestamp, reverse=True)
         snapshot.chainlink_reports = snapshot.chainlink_reports[: Config.MAX_STREAM_POINTS]
         snapshot.trades.sort(key=lambda trade: safe_int(trade.get("timestamp"), 0), reverse=True)
         snapshot.trades = snapshot.trades[: Config.MAX_STREAM_TRADES]
+        snapshot.cex_points.sort(key=lambda point: point.timestamp, reverse=True)
+        cutoff = time.time() - Config.ALPHA_HISTORY_SECONDS
+        snapshot.cex_points = [
+            point for point in snapshot.cex_points
+            if point.timestamp >= cutoff
+        ][: Config.MAX_CEX_POINTS]
+        snapshot.cex_price = self._composite_cex_price(snapshot)
 
         snapshot.current_price = snapshot.chainlink_reports[0].price if snapshot.chainlink_reports else None
         if snapshot.market.price_to_beat is None:
@@ -1082,6 +1516,8 @@ class App:
                 if pos.size * pos.avg_price > 0:
                     pos.percent_pnl = (pos.cash_pnl / (pos.size * pos.avg_price)) * 100.0
 
+        snapshot.alpha_ideas = [self._build_last_second_momentum_alpha(snapshot)]
+
     def _apply_btc_stream_update(self, price: float, timestamp_ms: int) -> None:
         point = ChainlinkPoint(timestamp=max(1, timestamp_ms // 1000), price=price)
 
@@ -1093,6 +1529,58 @@ class App:
             ]
             snapshot.chainlink_reports.insert(0, point)
             snapshot.btc_stream_at = time.time()
+            self._recompute_snapshot_view(snapshot)
+
+        self.state.mutate_snapshot(mutator)
+
+    def _apply_cex_stream_update(
+        self,
+        venue: str,
+        price: float,
+        size: Optional[float],
+        venue_timestamp: Optional[float],
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+    ) -> None:
+        event_time = venue_timestamp if venue_timestamp is not None else time.time()
+
+        def mutator(snapshot: Snapshot) -> None:
+            feed = snapshot.cex_feeds.get(venue)
+            if feed is None:
+                feed = CexVenueQuote(venue=venue)
+                snapshot.cex_feeds[venue] = feed
+
+            feed.price = price
+            feed.size = size
+            feed.bid = bid
+            feed.ask = ask
+            feed.updated_at = time.time()
+            feed.venue_timestamp = event_time
+
+            if venue == "binance":
+                snapshot.binance_stream_at = feed.updated_at
+            elif venue == "coinbase":
+                snapshot.coinbase_stream_at = feed.updated_at
+
+            composite = self._composite_cex_price(snapshot)
+            if composite is not None:
+                second_key = int(event_time)
+                snapshot.cex_points = [
+                    existing
+                    for existing in snapshot.cex_points
+                    if int(existing.timestamp) != second_key
+                ]
+                snapshot.cex_points.insert(
+                    0,
+                    CexPoint(
+                        timestamp=event_time,
+                        price=composite,
+                        venue=venue,
+                        size=size,
+                        notional=(size * price) if size is not None else None,
+                    ),
+                )
+
             self._recompute_snapshot_view(snapshot)
 
         self.state.mutate_snapshot(mutator)
@@ -1258,6 +1746,120 @@ class App:
 
         self.state.mutate_snapshot(mutator)
 
+    def _binance_stream_loop(self) -> None:
+        if not self.streams_enabled:
+            return
+
+        while not self.stop_event.is_set():
+            ws = None
+            try:
+                ws = create_connection(Config.BINANCE_WS_URL, timeout=1)
+                while not self.stop_event.is_set():
+                    try:
+                        raw = ws.recv()
+                    except WebSocketTimeoutException:
+                        continue
+
+                    if not raw:
+                        continue
+
+                    try:
+                        message = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("e") not in {"trade", "aggTrade"}:
+                        continue
+
+                    price = safe_float(message.get("p"))
+                    size = safe_float(message.get("q"))
+                    timestamp_ms = safe_int(message.get("T") or message.get("E"), 0)
+                    if price is None or timestamp_ms <= 0:
+                        continue
+                    self._apply_cex_stream_update(
+                        "binance",
+                        price,
+                        size,
+                        timestamp_ms / 1000.0,
+                    )
+            except Exception:
+                pass
+            finally:
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+
+            if not self.stop_event.is_set():
+                time.sleep(Config.STREAM_RECONNECT_SECONDS)
+
+    def _coinbase_stream_loop(self) -> None:
+        if not self.streams_enabled:
+            return
+
+        subscribe = {
+            "type": "subscribe",
+            "product_ids": ["BTC-USD"],
+            "channels": ["ticker"],
+        }
+
+        while not self.stop_event.is_set():
+            ws = None
+            try:
+                ws = create_connection(Config.COINBASE_WS_URL, timeout=1)
+                ws.send(json.dumps(subscribe))
+
+                while not self.stop_event.is_set():
+                    try:
+                        raw = ws.recv()
+                    except WebSocketTimeoutException:
+                        continue
+
+                    if not raw:
+                        continue
+
+                    try:
+                        message = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("type") != "ticker":
+                        continue
+                    if message.get("product_id") != "BTC-USD":
+                        continue
+
+                    price = safe_float(message.get("price"))
+                    size = safe_float(message.get("last_size"))
+                    bid = safe_float(message.get("best_bid"))
+                    ask = safe_float(message.get("best_ask"))
+                    venue_timestamp = parse_iso_timestamp(message.get("time"))
+                    if price is None:
+                        continue
+                    self._apply_cex_stream_update(
+                        "coinbase",
+                        price,
+                        size,
+                        venue_timestamp,
+                        bid=bid,
+                        ask=ask,
+                    )
+            except Exception:
+                pass
+            finally:
+                try:
+                    if ws is not None:
+                        ws.close()
+                except Exception:
+                    pass
+
+            if not self.stop_event.is_set():
+                time.sleep(Config.STREAM_RECONNECT_SECONDS)
+
     def _rtds_loop(self) -> None:
         if not self.streams_enabled:
             return
@@ -1408,7 +2010,10 @@ class App:
     def _refresh_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
+                previous_snapshot, _, _, _, _ = self.state.read()
                 snapshot = self.engine.snapshot()
+                snapshot = self._merge_live_snapshot(previous_snapshot, snapshot)
+                self._recompute_snapshot_view(snapshot)
                 self.state.update_snapshot(snapshot)
                 self.state.set_status(
                     f"Streaming | market {snapshot.market.slug} | snapshot {datetime.now().strftime('%H:%M:%S')}"
@@ -1498,6 +2103,10 @@ class App:
             feed_parts.append(f"btc ws {format_age(time.time() - snapshot.btc_stream_at)}")
         if snapshot.market_stream_at is not None:
             feed_parts.append(f"market ws {format_age(time.time() - snapshot.market_stream_at)}")
+        if snapshot.binance_stream_at is not None:
+            feed_parts.append(f"binance ws {format_age(time.time() - snapshot.binance_stream_at)}")
+        if snapshot.coinbase_stream_at is not None:
+            feed_parts.append(f"coinbase ws {format_age(time.time() - snapshot.coinbase_stream_at)}")
         lines.append(("dim", "Feeds         : " + " | ".join(feed_parts)))
         lines.append(("blank", ""))
         lines.append(("label", f"Current price : {format_num(current_price, 2)}"))
@@ -1538,6 +2147,38 @@ class App:
                 f"live {format_num(down_live, 3)} | last {format_num(snapshot.market.down.last_trade, 3)}",
             )
         )
+
+        lines.append(("blank", ""))
+        lines.append(("header", "Alpha"))
+        if not snapshot.alpha_ideas:
+            lines.append(("dim", "No alpha ideas yet"))
+        else:
+            for idea in snapshot.alpha_ideas:
+                style = "dim"
+                if idea.stance == "BUY UP":
+                    style = "up"
+                elif idea.stance == "BUY DOWN":
+                    style = "down"
+                elif idea.stance in {"SKIP", "WAIT"}:
+                    style = "dim"
+                lines.append(
+                    (
+                        style,
+                        (
+                            f"{idea.name}: {idea.stance}"
+                            f" | conf {format_pct(idea.confidence_pct, 0)}"
+                            f" | fair {format_cents(idea.fair_price)}"
+                            f" | mkt {format_cents(idea.market_price)}"
+                            f" | edge {format_signed_cents(idea.net_edge)}"
+                        ),
+                    )
+                )
+                if idea.status:
+                    lines.append(("dim", f"  {idea.status}"))
+                if idea.reasons:
+                    lines.append(("dim", f"  {idea.reasons[0]}"))
+                    for extra_reason in idea.reasons[1:3]:
+                        lines.append(("dim", f"  {extra_reason}"))
 
         lines.append(("blank", ""))
         lines.append(("header", "My current positions"))
@@ -1590,10 +2231,14 @@ class App:
         command_thread = threading.Thread(target=self._command_loop, name="commands", daemon=True)
         rtds_thread = threading.Thread(target=self._rtds_loop, name="rtds", daemon=True)
         market_stream_thread = threading.Thread(target=self._market_stream_loop, name="market-stream", daemon=True)
+        binance_thread = threading.Thread(target=self._binance_stream_loop, name="binance", daemon=True)
+        coinbase_thread = threading.Thread(target=self._coinbase_stream_loop, name="coinbase", daemon=True)
         refresh_thread.start()
         command_thread.start()
         rtds_thread.start()
         market_stream_thread.start()
+        binance_thread.start()
+        coinbase_thread.start()
 
         try:
             curses.wrapper(self._curses_main)
@@ -1604,6 +2249,8 @@ class App:
             command_thread.join(timeout=1.5)
             rtds_thread.join(timeout=1.5)
             market_stream_thread.join(timeout=1.5)
+            binance_thread.join(timeout=1.5)
+            coinbase_thread.join(timeout=1.5)
         return 0
 
     def _curses_main(self, stdscr: "curses._CursesWindow") -> None:
