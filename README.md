@@ -53,15 +53,7 @@ python btc_5m_cli.py --once
 - live BTC stream from Polymarket RTDS
 - live BTC spot tape from Binance and Coinbase for alpha
 - live Up/Down market stream from the order book websocket
-- first alpha strategy: last-second momentum arbitrage with a probabilistic edge model
+- alpha: Composite Weighted Technical Signal + Window-Delta
+- alpha: Last-second momentum arbitrage with a probabilistic edge model
 - simple fast keyboard flow
 - current-market-only view so the screen stays focused
-
-## Push To GitHub
-
-After creating your GitHub repo:
-
-```bash
-git remote add origin <your-repo-url>
-git push -u origin master
-```

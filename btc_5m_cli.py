@@ -68,6 +68,10 @@ class Config:
         "BTC5_BINANCE_WS_URL",
         "wss://stream.binance.com:9443/ws/btcusdt@trade",
     )
+    BINANCE_REST_BASE = os.getenv(
+        "BTC5_BINANCE_REST_BASE",
+        "https://api.binance.com",
+    )
     COINBASE_WS_URL = os.getenv(
         "BTC5_COINBASE_WS_URL",
         "wss://ws-feed.exchange.coinbase.com",
@@ -97,7 +101,7 @@ class Config:
     STREAM_RECONNECT_SECONDS = float(os.getenv("BTC5_STREAM_RECONNECT_SECONDS", "1.0"))
     MAX_STREAM_POINTS = int(os.getenv("BTC5_MAX_STREAM_POINTS", "240"))
     MAX_STREAM_TRADES = int(os.getenv("BTC5_MAX_STREAM_TRADES", "160"))
-    MAX_CEX_POINTS = int(os.getenv("BTC5_MAX_CEX_POINTS", "240"))
+    MAX_CEX_POINTS = int(os.getenv("BTC5_MAX_CEX_POINTS", "2400"))
     BTC_RTDS_FILTER = os.getenv("BTC5_RTDS_FILTER", '{"symbol":"btc/usd"}')
     CEX_STALE_SECONDS = float(os.getenv("BTC5_CEX_STALE_SECONDS", "2.5"))
     ALPHA_MONITOR_WINDOW_SECONDS = int(os.getenv("BTC5_ALPHA_MONITOR_WINDOW_SECONDS", "180"))
@@ -108,7 +112,13 @@ class Config:
     ALPHA_MONTE_CARLO_PATHS = int(os.getenv("BTC5_ALPHA_MONTE_CARLO_PATHS", "1000"))
     ALPHA_DRIFT_LOOKBACK_SECONDS = int(os.getenv("BTC5_ALPHA_DRIFT_LOOKBACK_SECONDS", "24"))
     ALPHA_VOL_LOOKBACK_SECONDS = int(os.getenv("BTC5_ALPHA_VOL_LOOKBACK_SECONDS", "60"))
-    ALPHA_HISTORY_SECONDS = int(os.getenv("BTC5_ALPHA_HISTORY_SECONDS", "150"))
+    ALPHA_HISTORY_SECONDS = int(os.getenv("BTC5_ALPHA_HISTORY_SECONDS", "1800"))
+    ALPHA_TECH_ACTIVE_WINDOW_SECONDS = int(os.getenv("BTC5_ALPHA_TECH_ACTIVE_WINDOW_SECONDS", "180"))
+    ALPHA_TECH_MIN_EDGE = float(os.getenv("BTC5_ALPHA_TECH_MIN_EDGE", "0.045"))
+    ALPHA_TECH_MIN_CANDLES = int(os.getenv("BTC5_ALPHA_TECH_MIN_CANDLES", "21"))
+    ALPHA_TECH_CANDLE_SECONDS = int(os.getenv("BTC5_ALPHA_TECH_CANDLE_SECONDS", "60"))
+    ALPHA_TECH_TICK_BUCKET_SECONDS = int(os.getenv("BTC5_ALPHA_TECH_TICK_BUCKET_SECONDS", "2"))
+    BINANCE_KLINE_LIMIT = int(os.getenv("BTC5_BINANCE_KLINE_LIMIT", "40"))
 
     BTC_5M_SERIES_ID = int(os.getenv("BTC5_SERIES_ID", "10684"))
     CHAINLINK_BTC_FEED_ID = os.getenv(
@@ -132,6 +142,9 @@ class Config:
 
 class AppError(RuntimeError):
     pass
+
+
+StyledTextLine = List[Tuple[str, str]]
 
 
 def clamp(value: float, low: float, high: float) -> float:
@@ -301,6 +314,41 @@ def stddev(values: List[float]) -> float:
     return math.sqrt(variance)
 
 
+def sign(value: float) -> float:
+    if value > 0:
+        return 1.0
+    if value < 0:
+        return -1.0
+    return 0.0
+
+
+def ema(values: List[float], period: int) -> Optional[float]:
+    if len(values) < period or period <= 0:
+        return None
+    multiplier = 2.0 / (period + 1.0)
+    current = mean(values[:period])
+    for value in values[period:]:
+        current = ((value - current) * multiplier) + current
+    return current
+
+
+def rsi(values: List[float], period: int = 14) -> Optional[float]:
+    if len(values) < period + 1:
+        return None
+    gains: List[float] = []
+    losses: List[float] = []
+    for previous, current in zip(values, values[1:]):
+        delta = current - previous
+        gains.append(max(delta, 0.0))
+        losses.append(abs(min(delta, 0.0)))
+    avg_gain = mean(gains[-period:])
+    avg_loss = mean(losses[-period:])
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 def nearest_price_at_or_before(
     reports: List["ChainlinkPoint"], target_ts: int
 ) -> Optional[float]:
@@ -450,6 +498,16 @@ class CexVenueQuote:
     ask: Optional[float] = None
     updated_at: Optional[float] = None
     venue_timestamp: Optional[float] = None
+
+
+@dataclass
+class CexCandle:
+    start_ts: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
 
 
 @dataclass
@@ -1130,6 +1188,8 @@ class App:
         self.command_queue: "queue.Queue[str]" = queue.Queue()
         self.once = once
         self.streams_enabled = create_connection is not None
+        self._seed_lock = threading.Lock()
+        self._cex_seed_loaded = False
 
     def _fresh_cex_feeds(self, snapshot: Snapshot) -> List[CexVenueQuote]:
         cutoff = time.time() - Config.CEX_STALE_SECONDS
@@ -1179,6 +1239,236 @@ class App:
             price = safe_float(trade.get("price"), 0.0) or 0.0
             total += size * price
         return total
+
+    def _build_cex_candles(
+        self,
+        snapshot: Snapshot,
+        candle_seconds: int,
+        lookback_seconds: int,
+    ) -> List[CexCandle]:
+        cutoff = time.time() - lookback_seconds
+        candles: Dict[int, CexCandle] = {}
+        for point in sorted(snapshot.cex_points, key=lambda item: item.timestamp):
+            if point.timestamp < cutoff:
+                continue
+            bucket = int(point.timestamp // candle_seconds) * candle_seconds
+            candle = candles.get(bucket)
+            point_notional = point.notional or 0.0
+            if candle is None:
+                candles[bucket] = CexCandle(
+                    start_ts=bucket,
+                    open=point.price,
+                    high=point.price,
+                    low=point.price,
+                    close=point.price,
+                    volume=point_notional,
+                )
+                continue
+            candle.high = max(candle.high, point.price)
+            candle.low = min(candle.low, point.price)
+            candle.close = point.price
+            candle.volume += point_notional
+        return [candles[key] for key in sorted(candles)]
+
+    def _build_tick_trend_buckets(
+        self,
+        snapshot: Snapshot,
+        bucket_seconds: int,
+        lookback_seconds: int = 24,
+    ) -> List[Tuple[int, float]]:
+        series = self._build_cex_series(snapshot, lookback_seconds)
+        buckets: Dict[int, Tuple[float, float]] = {}
+        for timestamp, price in series:
+            bucket = int(timestamp // bucket_seconds) * bucket_seconds
+            buckets[bucket] = (timestamp, price)
+        return [(bucket, buckets[bucket][1]) for bucket in sorted(buckets)]
+
+    def _load_binance_seed_points(self) -> List[CexPoint]:
+        payload = self.http.get_json(
+            f"{Config.BINANCE_REST_BASE}/api/v3/klines",
+            params={
+                "symbol": "BTCUSDT",
+                "interval": "1m",
+                "limit": Config.BINANCE_KLINE_LIMIT,
+            },
+        )
+        if not isinstance(payload, list):
+            return []
+
+        now_seconds = time.time()
+        seed_points: List[CexPoint] = []
+        for row in payload:
+            if not isinstance(row, list) or len(row) < 8:
+                continue
+            open_time = safe_int(row[0], 0) // 1000
+            open_price = safe_float(row[1])
+            high_price = safe_float(row[2])
+            low_price = safe_float(row[3])
+            close_price = safe_float(row[4])
+            quote_volume = safe_float(row[7], 0.0) or 0.0
+            if (
+                open_time <= 0
+                or open_price is None
+                or high_price is None
+                or low_price is None
+                or close_price is None
+            ):
+                continue
+            staged_points = [
+                (open_time + 1, open_price),
+                (open_time + 20, high_price),
+                (open_time + 40, low_price),
+                (open_time + 59, close_price),
+            ]
+            share_notional = quote_volume / max(1, len(staged_points))
+            for timestamp, price in staged_points:
+                if timestamp > now_seconds:
+                    continue
+                seed_points.append(
+                    CexPoint(
+                        timestamp=float(timestamp),
+                        price=price,
+                        venue="binance-seed",
+                        size=None,
+                        notional=share_notional,
+                    )
+                )
+        seed_points.sort(key=lambda item: item.timestamp, reverse=True)
+        return seed_points[: Config.MAX_CEX_POINTS]
+
+    def _seed_cex_history_if_needed(self, snapshot: Snapshot) -> None:
+        if self._cex_seed_loaded or len(snapshot.cex_points) >= (Config.ALPHA_TECH_MIN_CANDLES * 2):
+            return
+        with self._seed_lock:
+            if self._cex_seed_loaded or len(snapshot.cex_points) >= (Config.ALPHA_TECH_MIN_CANDLES * 2):
+                return
+            try:
+                seed_points = self._load_binance_seed_points()
+            except Exception:
+                self._cex_seed_loaded = True
+                return
+
+            if seed_points:
+                merged = list(snapshot.cex_points)
+                seen_seconds = {int(point.timestamp) for point in merged}
+                for point in seed_points:
+                    second_key = int(point.timestamp)
+                    if second_key in seen_seconds:
+                        continue
+                    merged.append(point)
+                    seen_seconds.add(second_key)
+                snapshot.cex_points = merged
+            self._cex_seed_loaded = True
+
+    def _alpha_market_setup(
+        self,
+        snapshot: Snapshot,
+        fair_prob_up: float,
+    ) -> Optional[Dict[str, float]]:
+        up_market_price = snapshot.market.up.gamma_ask
+        if up_market_price is None:
+            up_market_price = snapshot.market.up.buy_reference() or snapshot.market.up.display_price
+        down_market_price = snapshot.market.down.gamma_ask
+        if down_market_price is None:
+            down_market_price = snapshot.market.down.buy_reference() or snapshot.market.down.display_price
+        if up_market_price is None or down_market_price is None:
+            return None
+
+        fee_drag = clamp(snapshot.market.fee_rate_bps / 10000.0, 0.0, 0.03)
+        up_edge = fair_prob_up - up_market_price - fee_drag
+        down_edge = (1.0 - fair_prob_up) - down_market_price - fee_drag
+        choose_up = up_edge >= down_edge
+        fair_price = fair_prob_up if choose_up else (1.0 - fair_prob_up)
+        market_price = up_market_price if choose_up else down_market_price
+        net_edge = up_edge if choose_up else down_edge
+
+        return {
+            "up_market_price": up_market_price,
+            "down_market_price": down_market_price,
+            "up_edge": up_edge,
+            "down_edge": down_edge,
+            "fair_price": fair_price,
+            "market_price": market_price,
+            "net_edge": net_edge,
+            "choose_up": 1.0 if choose_up else 0.0,
+            "fee_drag": fee_drag,
+        }
+
+    def _nearest_series_price(
+        self,
+        series: List[Tuple[float, float]],
+        target_ts: float,
+        prefer_before: bool,
+    ) -> Optional[float]:
+        candidate: Optional[float] = None
+        if prefer_before:
+            for timestamp, price in series:
+                if timestamp <= target_ts:
+                    candidate = price
+                else:
+                    break
+            return candidate
+
+        for timestamp, price in series:
+            if timestamp >= target_ts:
+                return price
+        return None
+
+    def _minute_tape_segments(self, snapshot: Snapshot) -> StyledTextLine:
+        series = self._build_cex_series(snapshot, Config.ALPHA_HISTORY_SECONDS)
+        segments: StyledTextLine = [("dim", "Minute tape  : ")]
+        market_start = snapshot.market.start_ts
+        now_seconds = time.time()
+
+        for minute_index in range(5):
+            minute_start = market_start + (minute_index * 60)
+            minute_end = min(snapshot.market.end_ts, minute_start + 60)
+            minute_label = f"{minute_index + 1}m "
+            minute_style = "dim"
+            symbol = "○"
+            symbol_style = "dim"
+
+            if now_seconds >= minute_start:
+                minute_style = "label"
+                cutoff = min(now_seconds, float(minute_end))
+                prices_in_minute = [
+                    price
+                    for timestamp, price in series
+                    if minute_start <= timestamp <= cutoff
+                ]
+                open_price = prices_in_minute[0] if prices_in_minute else self._nearest_series_price(
+                    series,
+                    float(minute_start),
+                    prefer_before=True,
+                )
+                close_price = prices_in_minute[-1] if prices_in_minute else self._nearest_series_price(
+                    series,
+                    cutoff,
+                    prefer_before=True,
+                )
+                if open_price is not None and close_price is not None and open_price > 0:
+                    delta_pct = ((close_price - open_price) / open_price) * 100.0
+                    magnitude = abs(delta_pct)
+                    if magnitude < 0.004:
+                        strength = "weak"
+                    elif magnitude < 0.015:
+                        strength = "medium"
+                    else:
+                        strength = "strong"
+                    if delta_pct > 0:
+                        symbol = "●"
+                        symbol_style = f"dot_up_{strength}"
+                    elif delta_pct < 0:
+                        symbol = "●"
+                        symbol_style = f"dot_down_{strength}"
+                    else:
+                        symbol = "◌"
+                        symbol_style = "dim"
+
+            segments.append((minute_style, minute_label))
+            segments.append((symbol_style, f"{symbol}  "))
+
+        return segments
 
     def _build_last_second_momentum_alpha(self, snapshot: Snapshot) -> AlphaIdea:
         name = "Last-Second Momentum Arb"
@@ -1282,13 +1572,8 @@ class App:
             monte_carlo_up = hits / max(1, Config.ALPHA_MONTE_CARLO_PATHS)
 
         fair_prob_up = clamp((closed_form_up * 0.55) + (monte_carlo_up * 0.45), 0.01, 0.99)
-        up_market_price = snapshot.market.up.gamma_ask
-        if up_market_price is None:
-            up_market_price = snapshot.market.up.buy_reference() or snapshot.market.up.display_price
-        down_market_price = snapshot.market.down.gamma_ask
-        if down_market_price is None:
-            down_market_price = snapshot.market.down.buy_reference() or snapshot.market.down.display_price
-        if up_market_price is None or down_market_price is None:
+        alpha_setup = self._alpha_market_setup(snapshot, fair_prob_up)
+        if alpha_setup is None:
             return AlphaIdea(
                 name=name,
                 stance="WAIT",
@@ -1297,17 +1582,9 @@ class App:
                 status="Need both Up/Down live asks before comparing fair value",
             )
 
-        fee_drag = clamp(snapshot.market.fee_rate_bps / 10000.0, 0.0, 0.03)
-        up_edge = fair_prob_up - up_market_price - fee_drag
-        down_edge = (1.0 - fair_prob_up) - down_market_price - fee_drag
-        choose_up = up_edge >= down_edge
-        fair_price = fair_prob_up if choose_up else (1.0 - fair_prob_up)
-        market_price = up_market_price if choose_up else down_market_price
-        net_edge = up_edge if choose_up else down_edge
-
         agreement = 1.0 - abs(closed_form_up - monte_carlo_up)
         confidence = clamp(
-            (((fair_price if choose_up else (1.0 - fair_prob_up)) * 0.70) + (agreement * 0.30))
+            ((alpha_setup["fair_price"] * 0.70) + (agreement * 0.30))
             * 100.0,
             1.0,
             99.0,
@@ -1331,9 +1608,9 @@ class App:
                 name=name,
                 stance="WATCH",
                 confidence_pct=confidence,
-                fair_price=fair_price,
-                market_price=market_price,
-                net_edge=net_edge,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
                 fair_prob_up=fair_prob_up,
                 market_prob_up=snapshot.market_prob_up,
                 status=f"Monitoring now, but only act inside the final {Config.ALPHA_ACTIVE_WINDOW_SECONDS}s",
@@ -1345,9 +1622,9 @@ class App:
                 name=name,
                 stance="WAIT",
                 confidence_pct=confidence,
-                fair_price=fair_price,
-                market_price=market_price,
-                net_edge=net_edge,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
                 fair_prob_up=fair_prob_up,
                 market_prob_up=snapshot.market_prob_up,
                 status=f"Too close to expiry ({remaining}s left) for clean execution",
@@ -1359,9 +1636,9 @@ class App:
                 name=name,
                 stance="SKIP",
                 confidence_pct=confidence,
-                fair_price=fair_price,
-                market_price=market_price,
-                net_edge=net_edge,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
                 fair_prob_up=fair_prob_up,
                 market_prob_up=snapshot.market_prob_up,
                 status=(
@@ -1371,31 +1648,273 @@ class App:
                 reasons=reasons,
             )
 
-        if net_edge < Config.ALPHA_MIN_EDGE:
+        if alpha_setup["net_edge"] < Config.ALPHA_MIN_EDGE:
             return AlphaIdea(
                 name=name,
                 stance="WAIT",
                 confidence_pct=confidence,
-                fair_price=fair_price,
-                market_price=market_price,
-                net_edge=net_edge,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
                 fair_prob_up=fair_prob_up,
                 market_prob_up=snapshot.market_prob_up,
                 status=(
-                    f"Wait: net edge {format_prob(net_edge)} is below the "
+                    f"Wait: net edge {format_prob(alpha_setup['net_edge'])} is below the "
                     f"{format_prob(Config.ALPHA_MIN_EDGE)} trigger"
                 ),
                 reasons=reasons,
             )
 
-        stance = "BUY UP" if choose_up else "BUY DOWN"
+        stance = "BUY UP" if alpha_setup["choose_up"] >= 0.5 else "BUY DOWN"
         return AlphaIdea(
             name=name,
             stance=stance,
             confidence_pct=confidence,
-            fair_price=fair_price,
-            market_price=market_price,
-            net_edge=net_edge,
+            fair_price=alpha_setup["fair_price"],
+            market_price=alpha_setup["market_price"],
+            net_edge=alpha_setup["net_edge"],
+            fair_prob_up=fair_prob_up,
+            market_prob_up=snapshot.market_prob_up,
+            status=f"Active now with {remaining}s left",
+            reasons=reasons,
+        )
+
+    def _build_weighted_technical_alpha(self, snapshot: Snapshot) -> AlphaIdea:
+        name = "Composite Tech + Delta"
+        remaining = max(0, snapshot.market.end_ts - now_ts())
+        beat_price = snapshot.price_to_beat
+        if beat_price is None or beat_price <= 0:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Need the live window-open price before scoring",
+            )
+
+        fresh_feeds = self._fresh_cex_feeds(snapshot)
+        if not fresh_feeds:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Waiting for fresh Binance/Coinbase BTC ticks",
+            )
+
+        candle_lookback = max(
+            Config.ALPHA_HISTORY_SECONDS,
+            Config.ALPHA_TECH_MIN_CANDLES * Config.ALPHA_TECH_CANDLE_SECONDS,
+        )
+        candles = self._build_cex_candles(
+            snapshot,
+            Config.ALPHA_TECH_CANDLE_SECONDS,
+            candle_lookback,
+        )
+        if len(candles) < Config.ALPHA_TECH_MIN_CANDLES:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status=f"Seeding 1m candles ({len(candles)}/{Config.ALPHA_TECH_MIN_CANDLES})",
+            )
+
+        current_price = snapshot.cex_price or candles[-1].close
+        if current_price is None or current_price <= 0:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Composite CEX price is unavailable",
+            )
+
+        closes = [candle.close for candle in candles]
+        ema9 = ema(closes, 9)
+        ema21 = ema(closes, 21)
+        rsi14 = rsi(closes, 14)
+        if ema9 is None or ema21 is None or rsi14 is None or len(candles) < 3:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                status="Need full EMA/RSI history before scoring",
+            )
+
+        latest_candle = candles[-1]
+        prior_candle = candles[-2]
+        third_candle = candles[-3]
+
+        window_delta = (current_price - beat_price) / beat_price
+        window_component = 6.0 * clamp(window_delta / 0.00006, -1.0, 1.0)
+
+        latest_move = ((latest_candle.close - latest_candle.open) / latest_candle.open) if latest_candle.open else 0.0
+        prior_move = ((prior_candle.close - prior_candle.open) / prior_candle.open) if prior_candle.open else 0.0
+        third_move = ((third_candle.close - third_candle.open) / third_candle.open) if third_candle.open else 0.0
+        micro_component = 2.0 * clamp(
+            mean(
+                [
+                    clamp(prior_move / 0.00035, -1.0, 1.0),
+                    clamp(latest_move / 0.00035, -1.0, 1.0),
+                ]
+            ),
+            -1.0,
+            1.0,
+        )
+
+        acceleration_component = 1.5 * clamp(
+            (latest_move - third_move) / 0.00030,
+            -1.0,
+            1.0,
+        )
+
+        ema_component = 1.0 * clamp(
+            ((ema9 - ema21) / current_price) / 0.00030,
+            -1.0,
+            1.0,
+        )
+
+        rsi_component = 0.0
+        if rsi14 >= 75.0:
+            rsi_component = 1.5 * clamp((rsi14 - 75.0) / 15.0, 0.0, 1.0)
+        elif rsi14 <= 25.0:
+            rsi_component = -1.5 * clamp((25.0 - rsi14) / 15.0, 0.0, 1.0)
+
+        baseline_volumes = [candle.volume for candle in candles[-6:-1] if candle.volume > 0]
+        baseline_volume = mean(baseline_volumes)
+        volume_ratio = (latest_candle.volume / baseline_volume) if baseline_volume > 0 else 1.0
+        volume_direction = sign(latest_move if abs(latest_move) > 1e-9 else window_delta)
+        volume_component = 0.0
+        if baseline_volume > 0 and volume_ratio > 1.1 and volume_direction != 0:
+            volume_component = 1.0 * volume_direction * clamp((volume_ratio - 1.1) / 1.2, 0.0, 1.0)
+
+        tick_buckets = self._build_tick_trend_buckets(
+            snapshot,
+            Config.ALPHA_TECH_TICK_BUCKET_SECONDS,
+            lookback_seconds=20,
+        )
+        tick_component = 0.0
+        if len(tick_buckets) >= 5:
+            deltas: List[float] = []
+            for (_, previous_price), (_, current_bucket_price) in zip(tick_buckets, tick_buckets[1:]):
+                if previous_price <= 0:
+                    continue
+                deltas.append((current_bucket_price - previous_price) / previous_price)
+            if deltas:
+                consistency = sum(sign(delta) for delta in deltas) / len(deltas)
+                net_tick_move = (tick_buckets[-1][1] - tick_buckets[0][1]) / tick_buckets[0][1]
+                tick_component = 2.0 * clamp(
+                    (consistency * 0.65) + (clamp(net_tick_move / 0.00012, -1.0, 1.0) * 0.35),
+                    -1.0,
+                    1.0,
+                )
+
+        total_score = (
+            window_component
+            + micro_component
+            + acceleration_component
+            + ema_component
+            + rsi_component
+            + volume_component
+            + tick_component
+        )
+        max_score = 15.0
+        normalized_score = clamp(total_score / max_score, -1.0, 1.0)
+        fair_prob_up = clamp(sigmoid(normalized_score * 3.2), 0.02, 0.98)
+        confidence = clamp(abs(normalized_score) * 100.0, 1.0, 99.0)
+
+        alpha_setup = self._alpha_market_setup(snapshot, fair_prob_up)
+        if alpha_setup is None:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                confidence_pct=confidence,
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status="Need both Up/Down live asks before comparing fair value",
+            )
+
+        pm_volume_60s = self._recent_polymarket_volume_usd(snapshot, 60)
+        reason_summary = (
+            f"score {total_score:+.1f}/{max_score:.1f}"
+            f" | win {window_component:+.1f}"
+            f" | tick {tick_component:+.1f}"
+            f" | micro {micro_component:+.1f}"
+        )
+        indicator_summary = (
+            f"delta {window_delta * 100:.3f}%"
+            f" | EMA9/21 {((ema9 - ema21) / current_price) * 100:.3f}%"
+            f" | RSI {rsi14:.0f}"
+            f" | vol {volume_ratio:.2f}x"
+        )
+        pricing_summary = (
+            f"fair Up {format_prob(fair_prob_up)} | PM Up {format_prob(snapshot.market_prob_up)}"
+            f" | PM vol {format_usd(pm_volume_60s)} / 60s"
+        )
+        reasons = [reason_summary, indicator_summary, pricing_summary]
+
+        if remaining > Config.ALPHA_TECH_ACTIVE_WINDOW_SECONDS:
+            return AlphaIdea(
+                name=name,
+                stance="WATCH",
+                confidence_pct=confidence,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=f"Armed, but only fire inside the final {Config.ALPHA_TECH_ACTIVE_WINDOW_SECONDS}s",
+                reasons=reasons,
+            )
+
+        if remaining < Config.ALPHA_MIN_SECONDS_REMAINING:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                confidence_pct=confidence,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=f"Too close to expiry ({remaining}s left) for clean execution",
+                reasons=reasons,
+            )
+
+        if pm_volume_60s < Config.ALPHA_MIN_VOLUME_USD:
+            return AlphaIdea(
+                name=name,
+                stance="SKIP",
+                confidence_pct=confidence,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=(
+                    f"Skip: only {format_usd(pm_volume_60s)} traded in the last 60s "
+                    f"(need {format_usd(Config.ALPHA_MIN_VOLUME_USD)})"
+                ),
+                reasons=reasons,
+            )
+
+        if alpha_setup["net_edge"] < Config.ALPHA_TECH_MIN_EDGE:
+            return AlphaIdea(
+                name=name,
+                stance="WAIT",
+                confidence_pct=confidence,
+                fair_price=alpha_setup["fair_price"],
+                market_price=alpha_setup["market_price"],
+                net_edge=alpha_setup["net_edge"],
+                fair_prob_up=fair_prob_up,
+                market_prob_up=snapshot.market_prob_up,
+                status=(
+                    f"Wait: net edge {format_prob(alpha_setup['net_edge'])} is below the "
+                    f"{format_prob(Config.ALPHA_TECH_MIN_EDGE)} trigger"
+                ),
+                reasons=reasons,
+            )
+
+        stance = "BUY UP" if alpha_setup["choose_up"] >= 0.5 else "BUY DOWN"
+        return AlphaIdea(
+            name=name,
+            stance=stance,
+            confidence_pct=confidence,
+            fair_price=alpha_setup["fair_price"],
+            market_price=alpha_setup["market_price"],
+            net_edge=alpha_setup["net_edge"],
             fair_prob_up=fair_prob_up,
             market_prob_up=snapshot.market_prob_up,
             status=f"Active now with {remaining}s left",
@@ -1473,6 +1992,7 @@ class App:
         return current
 
     def _recompute_snapshot_view(self, snapshot: Snapshot) -> None:
+        self._seed_cex_history_if_needed(snapshot)
         snapshot.chainlink_reports.sort(key=lambda point: point.timestamp, reverse=True)
         snapshot.chainlink_reports = snapshot.chainlink_reports[: Config.MAX_STREAM_POINTS]
         snapshot.trades.sort(key=lambda trade: safe_int(trade.get("timestamp"), 0), reverse=True)
@@ -1516,7 +2036,10 @@ class App:
                 if pos.size * pos.avg_price > 0:
                     pos.percent_pnl = (pos.cash_pnl / (pos.size * pos.avg_price)) * 100.0
 
-        snapshot.alpha_ideas = [self._build_last_second_momentum_alpha(snapshot)]
+        snapshot.alpha_ideas = [
+            self._build_weighted_technical_alpha(snapshot),
+            self._build_last_second_momentum_alpha(snapshot),
+        ]
 
     def _apply_btc_stream_update(self, price: float, timestamp_ms: int) -> None:
         point = ChainlinkPoint(timestamp=max(1, timestamp_ms // 1000), price=price)
@@ -1565,21 +2088,34 @@ class App:
             composite = self._composite_cex_price(snapshot)
             if composite is not None:
                 second_key = int(event_time)
-                snapshot.cex_points = [
-                    existing
-                    for existing in snapshot.cex_points
-                    if int(existing.timestamp) != second_key
-                ]
-                snapshot.cex_points.insert(
-                    0,
-                    CexPoint(
-                        timestamp=event_time,
-                        price=composite,
-                        venue=venue,
-                        size=size,
-                        notional=(size * price) if size is not None else None,
+                point_notional = (size * price) if size is not None else None
+                existing_point = next(
+                    (
+                        existing
+                        for existing in snapshot.cex_points
+                        if int(existing.timestamp) == second_key
                     ),
+                    None,
                 )
+                if existing_point is not None:
+                    existing_point.timestamp = event_time
+                    existing_point.price = composite
+                    existing_point.venue = venue
+                    if size is not None:
+                        existing_point.size = (existing_point.size or 0.0) + size
+                    if point_notional is not None:
+                        existing_point.notional = (existing_point.notional or 0.0) + point_notional
+                else:
+                    snapshot.cex_points.insert(
+                        0,
+                        CexPoint(
+                            timestamp=event_time,
+                            price=composite,
+                            venue=venue,
+                            size=size,
+                            notional=point_notional,
+                        ),
+                    )
 
             self._recompute_snapshot_view(snapshot)
 
@@ -2084,7 +2620,7 @@ class App:
             except Exception as exc:
                 self.state.set_status(str(exc), is_error=True)
 
-    def _build_lines(self, snapshot: Snapshot) -> List[Tuple[str, str]]:
+    def _build_lines(self, snapshot: Snapshot) -> List[Tuple[str, str | StyledTextLine]]:
         remaining = max(0, snapshot.market.end_ts - now_ts())
         positions = snapshot.positions
         total_value = sum(pos.current_value or 0.0 for pos in positions)
@@ -2095,7 +2631,7 @@ class App:
         delta = current_price - price_to_beat if current_price is not None and price_to_beat is not None else None
         delta_pct = ((delta / price_to_beat) * 100.0) if delta is not None and price_to_beat else None
 
-        lines: List[Tuple[str, str]] = []
+        lines: List[Tuple[str, str | StyledTextLine]] = []
         lines.append(("header", f"{Config.MARKET_LABEL} Polymarket Trader"))
         lines.append(("dim", f"Market: {snapshot.market.slug} | ends in {format_age(remaining)} | user {self.auth.user_address or 'watch-only'}"))
         feed_parts = [f"snapshot {format_age(time.time() - snapshot.captured_at)}"]
@@ -2125,29 +2661,17 @@ class App:
             lines.append(("dim", "Why           : " + " | ".join(snapshot.momentum_reasons)))
         if snapshot.market_prob_up is not None:
             lines.append(("dim", f"Market lean   : Up {snapshot.market_prob_up * 100:.1f}% | Down {(1 - snapshot.market_prob_up) * 100:.1f}%"))
+        lines.append(("segments", self._minute_tape_segments(snapshot)))
 
         lines.append(("blank", ""))
-        up_live = snapshot.market.up.display_price
-        down_live = snapshot.market.down.display_price
         lines.append(
             (
-                "label",
-                "UP    "
-                f"bid {format_num(snapshot.market.up.gamma_bid, 3)} x {format_num(snapshot.market.up.best_bid_size, 0)} | "
-                f"ask {format_num(snapshot.market.up.gamma_ask, 3)} x {format_num(snapshot.market.up.best_ask_size, 0)} | "
-                f"live {format_num(up_live, 3)} | last {format_num(snapshot.market.up.last_trade, 3)}",
+                "dim",
+                "Quotes        : "
+                f"Up {format_cents(snapshot.market.up.gamma_bid)}/{format_cents(snapshot.market.up.gamma_ask)} live {format_cents(snapshot.market.up.display_price)}"
+                f" | Down {format_cents(snapshot.market.down.gamma_bid)}/{format_cents(snapshot.market.down.gamma_ask)} live {format_cents(snapshot.market.down.display_price)}",
             )
         )
-        lines.append(
-            (
-                "label",
-                "DOWN  "
-                f"bid {format_num(snapshot.market.down.gamma_bid, 3)} x {format_num(snapshot.market.down.best_bid_size, 0)} | "
-                f"ask {format_num(snapshot.market.down.gamma_ask, 3)} x {format_num(snapshot.market.down.best_ask_size, 0)} | "
-                f"live {format_num(down_live, 3)} | last {format_num(snapshot.market.down.last_trade, 3)}",
-            )
-        )
-
         lines.append(("blank", ""))
         lines.append(("header", "Alpha"))
         if not snapshot.alpha_ideas:
@@ -2173,12 +2697,13 @@ class App:
                         ),
                     )
                 )
+                detail_parts: List[str] = []
                 if idea.status:
-                    lines.append(("dim", f"  {idea.status}"))
+                    detail_parts.append(idea.status)
                 if idea.reasons:
-                    lines.append(("dim", f"  {idea.reasons[0]}"))
-                    for extra_reason in idea.reasons[1:3]:
-                        lines.append(("dim", f"  {extra_reason}"))
+                    detail_parts.extend(idea.reasons[:2])
+                if detail_parts:
+                    lines.append(("dim", "  " + " | ".join(detail_parts)))
 
         lines.append(("blank", ""))
         lines.append(("header", "My current positions"))
@@ -2209,6 +2734,37 @@ class App:
         lines.append(("dim", "Commands: u10 d1.5 su3 sdall r q"))
         return lines
 
+    def _line_to_text(self, line: str | StyledTextLine) -> str:
+        if isinstance(line, list):
+            return "".join(text for _, text in line)
+        return line
+
+    def _style_attr(self, style: str) -> int:
+        attr = curses.A_NORMAL
+        if style == "header":
+            attr = curses.color_pair(1) | curses.A_BOLD
+        elif style == "up":
+            attr = curses.color_pair(2)
+        elif style == "down":
+            attr = curses.color_pair(3)
+        elif style == "dim":
+            attr = curses.A_DIM
+        elif style == "label":
+            attr = curses.A_BOLD
+        elif style == "dot_up_weak":
+            attr = curses.color_pair(2) | curses.A_DIM
+        elif style == "dot_up_medium":
+            attr = curses.color_pair(2)
+        elif style == "dot_up_strong":
+            attr = curses.color_pair(2) | curses.A_BOLD
+        elif style == "dot_down_weak":
+            attr = curses.color_pair(3) | curses.A_DIM
+        elif style == "dot_down_medium":
+            attr = curses.color_pair(3)
+        elif style == "dot_down_strong":
+            attr = curses.color_pair(3) | curses.A_BOLD
+        return attr
+
     def run_once(self) -> int:
         self._refresh_loop()
         snapshot, error, status, status_is_error, _ = self.state.read()
@@ -2217,8 +2773,9 @@ class App:
             return 1
 
         for _, line in self._build_lines(snapshot):
-            if line:
-                print(line)
+            rendered = self._line_to_text(line)
+            if rendered:
+                print(rendered)
         print("")
         print(f"Status: {status}")
         return 0
@@ -2285,21 +2842,33 @@ class App:
             for style, line in lines:
                 if row >= height - 3:
                     break
-                attr = curses.A_NORMAL
-                if style == "header":
-                    attr = curses.color_pair(1) | curses.A_BOLD
-                elif style == "up":
-                    attr = curses.color_pair(2)
-                elif style == "down":
-                    attr = curses.color_pair(3)
-                elif style == "dim":
-                    attr = curses.A_DIM
-                elif style == "label":
-                    attr = curses.A_BOLD
-                try:
-                    stdscr.addnstr(row, 0, line, max(0, width - 1), attr)
-                except curses.error:
-                    pass
+                if isinstance(line, list):
+                    col = 0
+                    for segment_style, segment_text in line:
+                        if col >= width - 1:
+                            break
+                        try:
+                            stdscr.addnstr(
+                                row,
+                                col,
+                                segment_text,
+                                max(0, width - col - 1),
+                                self._style_attr(segment_style),
+                            )
+                        except curses.error:
+                            pass
+                        col += len(segment_text)
+                else:
+                    try:
+                        stdscr.addnstr(
+                            row,
+                            0,
+                            line,
+                            max(0, width - 1),
+                            self._style_attr(style),
+                        )
+                    except curses.error:
+                        pass
                 row += 1
 
             status_prefix = "Error" if status_is_error else "Status"
